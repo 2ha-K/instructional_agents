@@ -12,12 +12,13 @@ from typing import Optional, Dict, Any, List, List
 from pathlib import Path
 from datetime import datetime
 from queue import Queue
-from threading import Thread
+from threading import Lock, Thread
 
 from fastapi import FastAPI, BackgroundTasks, HTTPException, UploadFile, File, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, model_validator
 from typing import Optional as Opt
 import uvicorn
@@ -767,8 +768,25 @@ class LogCapture:
                 pass
         self.original_stdout.flush()
 
+# Both pipelines temporarily replace process-wide stdout and OPENAI_API_KEY.
+# Hold this lock in the worker, never on the API event-loop thread.
+_pipeline_lock = Lock()
+
+
+def _run_pipeline_task(function, *args):
+    with _pipeline_lock:
+        return function(*args)
+
+
 # Background task function
 async def run_generation_task(task_id: str, request: CourseRequest, api_key: str):
+    """Keep the synchronous pipeline (including Playwright) off the API loop."""
+    await run_in_threadpool(
+        _run_pipeline_task, _run_generation_task, task_id, request, api_key
+    )
+
+
+def _run_generation_task(task_id: str, request: CourseRequest, api_key: str):
     """
     Run the course generation in background
     """
@@ -841,7 +859,7 @@ async def run_generation_task(task_id: str, request: CourseRequest, api_key: str
         tasks[task_id]["current_stage"] = "Starting workflow"
         tasks[task_id]["updated_at"] = datetime.now().isoformat()
         
-        # Run the generation (this is synchronous, but we're in a background task)
+        # Run the synchronous generation on the background worker thread.
         # Note: For better progress tracking, you might want to modify ADDIE to accept callbacks
         run_instructional_design(
             course_name=request.course_name,
@@ -909,6 +927,13 @@ async def run_generation_task(task_id: str, request: CourseRequest, api_key: str
 
 # Background task function for optimization
 async def run_optimization_task(task_id: str, request: OptimizeRequest, api_key: str):
+    """Use the same worker boundary and shared-state lock as generation."""
+    await run_in_threadpool(
+        _run_pipeline_task, _run_optimization_task, task_id, request, api_key
+    )
+
+
+def _run_optimization_task(task_id: str, request: OptimizeRequest, api_key: str):
     """
     Run optimization in background. Mirrors run_generation_task.
     """
